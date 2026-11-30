@@ -6,7 +6,7 @@ concepts divided by the total number of positive labels across the dataset.
 Class Accuracy is Top-1 accuracy. Both accuracies are reported as percentages.
 
 python evaluate.py \
-    --checkpoint runs/cbm_cem_clean_lr0.001_wd0.00004_lambda0.01_plateau.XXXXXX/cbm_seed1/attempt1/best_model_1.pth \
+    --checkpoint /home/b311/data1/25-hutianma/Interpretability/runs/cbm_cem_clean_lr0.001_wd0.00004_lambda0.01_plateau.SOc4Ly/cbm_seed1/attempt1/best_model_1.pth \
     --model-type cbm \
     --backbone resnet50 \
     --concept-activation sigmoid \
