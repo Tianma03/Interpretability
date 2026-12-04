@@ -354,19 +354,6 @@ def train(args):
                 }) + "\n")
                 metrics_file.flush()
 
-                # An additional state-dict artifact does not change best-model selection.
-                torch.save({
-                    "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict(),
-                    "args": vars(args),
-                    "concept_weights": imbalance,
-                    "best_val_epoch": best_val_epoch,
-                    "best_val_accuracy": best_val_acc,
-                    "best_early_stopping_epoch": best_stop_epoch,
-                    "best_early_stopping_value": best_stop_value,
-                }, log_dir / "last_checkpoint.pth")
 
                 if epoch - best_stop_epoch >= args.early_stopping_patience:
                     logger.write(f"Early stopping because val {args.early_stopping_monitor} has not improved\n")
