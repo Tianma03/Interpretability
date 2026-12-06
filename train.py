@@ -5,7 +5,7 @@ Reference: https://github.com/yewsiang/ConceptBottleneck/blob/master/CUB/train.p
 With a validation split, learning-rate scheduling uses fixed ReduceLROnPlateau
 settings. Train+val retraining retains StepLR. Early stopping can monitor loss
 or accuracy; best weights always use classification accuracy.
-ResNet18 uses 224-pixel inputs and has no Inception auxiliary branch. ImageNet
+ResNet18 defaults to 224-pixel inputs and has no Inception auxiliary branch. ImageNet
 normalization is used for the ResNet backbones by default; --normalization upstream selects the original
 dataset.py normalization instead. No test data is used for model selection.
 Defaults follow the upstream Joint0.01 seed-1 recipe: SGD, lr=0.001,
@@ -75,7 +75,7 @@ def build_loaders(args, device):
         "no_img": False,
         "batch_size": args.batch_size,
         "image_dir": args.image_dir,
-        "resol": 224,
+        "resol": args.image_size,
         "normalization": args.normalization,
         "num_workers": args.num_workers,
         "pin_memory": device.type == "cuda",
@@ -387,6 +387,7 @@ def parse_args(argv=None):
     parser.add_argument("--early-stopping-patience", type=int, default=100)
     parser.add_argument("--early-stopping-monitor", choices=["accuracy", "loss"], default="accuracy")
     parser.add_argument("--batch-size", "-b", type=int, default=64)
+    parser.add_argument("--image-size", type=int, default=224, help="Square input crop size (default: 224)")
     parser.add_argument("--optimizer", "-optimizer", type=str.lower, choices=["sgd", "adam", "rmsprop"], default="sgd")
     parser.add_argument("--lr", "-lr", type=float, default=0.001)
     parser.add_argument("--weight-decay", "-weight_decay", type=float, default=0.0004)
@@ -403,6 +404,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 1 or args.scheduler_step < 1:
         parser.error("epochs, batch-size, and scheduler-step must be positive")
+    if args.image_size < 1:
+        parser.error("image-size must be positive")
     if not 0 < args.lr < float("inf"):
         parser.error("lr must be finite and positive")
     if not 0 <= args.weight_decay < float("inf"):
