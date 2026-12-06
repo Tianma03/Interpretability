@@ -14,11 +14,17 @@ class JointCBM(nn.Module):
         num_classes=200,
         concept_activation="none",
         freeze_backbone=False,
+        dropout=0.5,
+        concept_init="trunc_normal",
     ):
         super().__init__()
 
         if concept_activation not in ("none", "sigmoid"):
             raise ValueError("Invalid concept activation")
+        if not 0 <= dropout <= 1:
+            raise ValueError("dropout must be in [0, 1]")
+        if concept_init not in ("default", "trunc_normal"):
+            raise ValueError("Invalid concept initialization")
 
         self.concept_activation = concept_activation
 
@@ -31,17 +37,21 @@ class JointCBM(nn.Module):
             for param in self.backbone.parameters():
                 param.requires_grad_(False)
 
-        self.dropout = nn.Dropout(p=0.5)
+        # Feature dropout; p=0 keeps all backbone features.
+        self.dropout = nn.Dropout(p=dropout)
 
+        # Concept prediction head
         self.concept_heads = nn.ModuleList([
             nn.Linear(self.backbone.feature_dim, 1)
             for _ in range(num_concepts)
         ])
 
-        for head in self.concept_heads:
-            nn.init.trunc_normal_(
-                head.weight, std=0.1, a=-0.2, b=0.2
-            )
+        # Keep Linear's default initialization unless explicitly overridden.
+        if concept_init == "trunc_normal":
+            for head in self.concept_heads:
+                nn.init.trunc_normal_(
+                    head.weight, std=0.1, a=-0.2, b=0.2
+                )
 
         self.classifier = nn.Linear(
             num_concepts, num_classes
