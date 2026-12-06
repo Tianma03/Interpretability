@@ -1,9 +1,9 @@
-"""Original Joint CBM losses for ResNet18 models without an auxiliary branch.
+"""Joint CBM losses with original BCE Sum and optional CPO BCE Mean.
 
 Reference: https://github.com/yewsiang/ConceptBottleneck/blob/master/CUB/train.py
 
 Class Loss: class cross-entropy averaged over the batch.
-Concept Loss: batch-mean BCE for each concept, summed over all concepts.
+Concept Loss: batch-mean BCE, summed (default) or averaged over concepts.
 Joint Loss: Class Loss + attr_loss_weight * Concept Loss.
 
 Concept imbalance weights follow upstream BCE weight, rather than pos_weight.
@@ -38,15 +38,19 @@ class ConceptLoss(nn.Module):
 
     concept_weights: optional [C] weights; upstream uses N_negative / N_positive.
     Each weight scales both positive and negative losses for its concept.
+    reduction: "sum" sums batch-mean BCE over concepts; "mean" averages all BCE entries.
     """
 
-    def __init__(self, num_concepts=112, concept_weights=None):
+    def __init__(self, num_concepts=112, concept_weights=None, reduction="sum"):
         super().__init__()
 
         if num_concepts < 1:
             raise ValueError("num_concepts must be positive")
+        if reduction not in ("sum", "mean"):
+            raise ValueError('reduction must be "sum" or "mean"')
 
         self.num_concepts = num_concepts
+        self.reduction = reduction
 
         weights = None
         if concept_weights is not None:
@@ -111,23 +115,26 @@ class ConceptLoss(nn.Module):
             reduction="none",
         )
 
-        # [B, C] -> [C] -> scalar: average over the batch, then sum over concepts.
-        # losses.mean() would also divide by the concept count, changing upstream lambda scaling.
+        # Original CBM sums batch-mean BCE over concepts; CPO averages all entries.
+        if self.reduction == "mean":
+            return losses.mean()
         return losses.mean(dim=0).sum()
 
 
 class JointCBMLoss(nn.Module):
-    """Combine class and concept losses into the original Joint CBM training objective.
+    """Combine class and concept losses with configurable concept reduction.
 
     attr_loss_weight: concept loss coefficient lambda.
     num_concepts: number of concepts, defaulting to 112 for CUB112.
     concept_weights: per-concept imbalance weights passed to ConceptLoss.
-    normalize_loss: divide total loss by 1 + lambda * num_concepts, as upstream.
+    normalize_loss: divide by 1 + lambda * num_concepts (sum) or 1 + lambda (mean).
+    concept_reduction: "sum" (original CBM, default) or "mean" (CPO).
 
     forward accepts JointCBM outputs [class_logits, *concept_logits].
     By default, returns the scalar total loss for backward.
     return_components=True also returns both component losses for logging.
-    Components are unweighted and unnormalized; lambda=0 skips concept supervision and reports zero concept loss.
+    Components exclude lambda and total-loss normalization; concept imbalance weights still apply.
+    lambda=0 skips concept supervision and reports zero concept loss.
     """
 
     def __init__(
@@ -136,6 +143,7 @@ class JointCBMLoss(nn.Module):
         num_concepts=112,
         concept_weights=None,
         normalize_loss=False,
+        concept_reduction="sum",
     ):
         super().__init__()
 
@@ -149,6 +157,7 @@ class JointCBMLoss(nn.Module):
         self.concept_loss = ConceptLoss(
             num_concepts=num_concepts,
             concept_weights=concept_weights,
+            reduction=concept_reduction,
         )
 
     def forward(
@@ -181,7 +190,8 @@ class JointCBMLoss(nn.Module):
 
         # Normalize only the training objective; keep raw component values for logging.
         if self.normalize_loss:
-            normalizer = 1 + self.attr_loss_weight * self.concept_loss.num_concepts
+            concept_scale = self.concept_loss.num_concepts if self.concept_loss.reduction == "sum" else 1
+            normalizer = 1 + self.attr_loss_weight * concept_scale
             loss = loss / normalizer
 
         if return_components:
