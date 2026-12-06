@@ -250,6 +250,7 @@ def train(args):
         num_concepts=NUM_CONCEPTS,
         concept_weights=imbalance,
         normalize_loss=args.normalize_loss,
+        concept_reduction=args.concept_reduction,
     ).to(device)
 
     optimizer = build_optimizer(model, args)
@@ -387,6 +388,7 @@ def parse_args(argv=None):
     parser.add_argument("--weight-decay", "-weight_decay", type=float, default=0.0004)
     parser.add_argument("--scheduler-step", "-scheduler_step", type=int, default=1000, help="StepLR interval for --ckpt 1 only")
     parser.add_argument("--attr-loss-weight", "-attr_loss_weight", type=float, default=0.01)
+    parser.add_argument("--concept-reduction", choices=["sum", "mean"], default="sum")
     parser.add_argument("--weighted-loss", "-weighted_loss", choices=["multiple", "single", "none"], default="multiple")
     parser.add_argument("--normalize-loss", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--normalization", choices=["imagenet", "upstream"], default="imagenet")
