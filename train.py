@@ -33,7 +33,7 @@ from data.dataload import find_class_imbalance, load_data
 from model.cbm import JointCBM
 from model.cem import ConceptEmbeddingModel
 from utils.loss import JointCBMLoss
-
+from utils.metric import topk_concept_counts
 
 NUM_CONCEPTS = 112
 NUM_CLASSES = 200
@@ -189,6 +189,137 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
 
     return {name: value / sample_count for name, value in totals.items()}
 
+#eval models
+@torch.inference_mode()
+def evaluate_model(model, loader, device):
+    """Accumulate dataset-level Top-1 Class Acc and Top-K Concept Acc."""
+    model.eval()
+    class_correct = 0
+    sample_count = 0
+    concept_correct = 0
+    concept_total = 0
+
+    for images, class_labels, concept_labels in loader:
+        images = images.to(device, non_blocking=True)
+        class_labels = class_labels.to(device, non_blocking=True)
+
+        if isinstance(concept_labels, (list, tuple)):
+            concept_labels = torch.stack(concept_labels, dim=1)
+        concept_labels = concept_labels.to(
+            device=device,
+            dtype=torch.float32,
+            non_blocking=True,
+        )
+
+        outputs = model(images)
+        if not isinstance(outputs, (list, tuple)) or len(outputs) != NUM_CONCEPTS + 1:
+            raise ValueError(f"Expected JointCBM outputs [class_logits, *{NUM_CONCEPTS} concept_logits]")
+
+        class_logits = outputs[0]
+        concept_logits = torch.cat(outputs[1:], dim=1)
+        if class_logits.shape != (images.size(0), NUM_CLASSES):
+            raise ValueError(f"Expected class logits shaped [B, {NUM_CLASSES}]")
+
+        predictions = class_logits.argmax(dim=1)
+        class_correct += int((predictions == class_labels).sum().item())
+        sample_count += images.size(0)
+
+        # Rank raw logits directly; sigmoid saturation could introduce extra ties.
+        correct, total = topk_concept_counts(concept_logits, concept_labels)
+        concept_correct += correct
+        concept_total += total
+
+    if sample_count == 0:
+        raise ValueError("Cannot evaluate an empty dataset")
+
+    return {
+        "samples": sample_count,
+        "class_correct": class_correct,
+        "class_accuracy": 100.0 * class_correct / sample_count,
+        "concept_correct": concept_correct,
+        "concept_total": concept_total,
+        "concept_accuracy": 100.0 * concept_correct / concept_total if concept_total else None,
+        "concept_metric": "topk_positive_hits_over_total_positive_labels",
+        "accuracy_unit": "percent",
+    }
+
+
+def load_best_model(checkpoint_path, args, device):
+    """Load either a whole-module checkpoint or a state_dict checkpoint for CBM/CEM."""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+    if isinstance(checkpoint, torch.nn.Module):
+        model = checkpoint
+    elif isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        if args.model == "cem":
+            model = ConceptEmbeddingModel(
+                backbone=args.backbone,
+                pretrained=False,
+                n_concepts=NUM_CONCEPTS,
+                n_tasks=NUM_CLASSES,
+                emb_size=16,
+                training_intervention_prob=0.25,
+                c2y_layers=None,
+            )
+        else:
+            model = JointCBM(
+                backbone_name=args.backbone,
+                pretrained=False,
+                num_concepts=NUM_CONCEPTS,
+                num_classes=NUM_CLASSES,
+                concept_activation=args.concept_activation,
+                freeze_backbone=args.freeze_backbone,
+                dropout=args.dropout,
+                concept_init=args.concept_init,
+            )
+        model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    else:
+        raise ValueError(f"Unsupported checkpoint format at {checkpoint_path}")
+
+    model = model.to(device)
+    model.eval()
+    return model
+
+
+def evaluate_best_checkpoint(best_ckpt_path, args, device, logger):
+    """Unconditionally evaluate best_model_<seed>.pth on test.pkl and write to log.txt."""
+    if not best_ckpt_path.exists():
+        logger.write(f"Skip post-training evaluation: checkpoint not found at {best_ckpt_path}\n")
+        return None
+
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    test_path = data_dir / "test.pkl"
+    if not test_path.exists():
+        logger.write(f"Skip post-training evaluation: {test_path} not found\n")
+        return None
+
+    image_dir = Path(args.image_dir).expanduser().resolve()
+    eval_model = load_best_model(best_ckpt_path, args, device)
+    eval_loader = load_data(
+        [str(test_path)],
+        use_attr=True,
+        no_img=False,
+        batch_size=args.batch_size,
+        image_dir=str(image_dir),
+        resol=args.image_size,
+        normalization=args.normalization,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+    )
+
+    results = evaluate_model(eval_model, eval_loader, device)
+
+    concept_acc_str = (
+        "N/A" if results["concept_accuracy"] is None else f"{results['concept_accuracy']:.2f}%"
+    )
+    logger.write(
+        "eval:\n"
+        f"    sample:{results['samples']}\n"
+        f"    Task acc: {results['class_accuracy']:.2f}%\n"
+        f"    concept acc: {concept_acc_str}\n"
+    )
+
+    return results
 
 def update_learning_rate(scheduler, epoch, stop_epoch):
     """Preserve upstream's epoch-indexed StepLR timing on current PyTorch versions."""
@@ -267,6 +398,8 @@ def train(args):
 
     best_val_epoch = -1
     best_val_acc = 0.0
+    best_ckpt_path = log_dir / f"best_model_{args.seed}.pth"
+    eval_results = None
     best_stop_epoch = -1
     best_stop_value = math.inf if args.early_stopping_monitor == "loss" else 0.0
     logger = Logger(log_dir / "log.txt")
@@ -361,10 +494,17 @@ def train(args):
                 if epoch - best_stop_epoch >= args.early_stopping_patience:
                     logger.write(f"Early stopping because val {args.early_stopping_monitor} has not improved\n")
                     break
+        del model, optimizer, scheduler
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        eval_results = evaluate_best_checkpoint(best_ckpt_path, args, device, logger)
     finally:
         logger.close()
 
-    return {"best_val_epoch": best_val_epoch, "best_val_accuracy": best_val_acc}
+    return {"best_val_epoch": best_val_epoch, 
+            "best_val_accuracy": best_val_acc,
+            "eval_results": eval_results,
+            }
 
 
 def parse_args(argv=None):
