@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-__all__ = ["ClassLoss", "ConceptLoss", "JointCBMLoss"]
+__all__ = ["ClassLoss", "ConceptLoss", "CPOLoss", "JointCBMLoss"]
 
 
 class ClassLoss(nn.Module):
@@ -121,6 +121,57 @@ class ConceptLoss(nn.Module):
         return losses.mean(dim=0).sum()
 
 
+class CPOLoss(nn.Module):
+    """CPO preference loss on raw [B, C] concept logits; mean matches the official default."""
+
+    def __init__(self, num_concepts=112, temperature=1, beta=1, reduction="mean"):
+        super().__init__()
+        if num_concepts < 1:
+            raise ValueError("num_concepts must be positive")
+        if reduction not in ("mean", "sum"):
+            raise ValueError('reduction must be "mean" or "sum"')
+        self.num_concepts = num_concepts
+        self.temperature = temperature
+        self.beta = beta
+        self.reduction = reduction
+
+    @staticmethod
+    def _inverse_sigmoid(values):
+        # Match the official CPO handling of exact 0 and 1 probabilities.
+        values = torch.where(values == 0, values + 1e-6, values)
+        values = torch.where(values == 1, values - 1e-6, values)
+        return torch.log(values / (1 - values))
+
+    def forward(self, concept_logits, concept_labels):
+        if isinstance(concept_logits, (list, tuple)):
+            if len(concept_logits) != self.num_concepts:
+                raise ValueError(f"Expected {self.num_concepts} concept logit tensors")
+            concept_logits = torch.cat(concept_logits, dim=1)
+        if concept_logits.ndim != 2 or concept_logits.shape[1] != self.num_concepts:
+            raise ValueError(f"concept_logits must have shape [B, {self.num_concepts}]")
+        if isinstance(concept_labels, (list, tuple)):
+            concept_labels = torch.stack(concept_labels, dim=1)
+        targets = torch.as_tensor(concept_labels, device=concept_logits.device, dtype=concept_logits.dtype)
+        if targets.shape != concept_logits.shape:
+            raise ValueError("concept_labels and concept_logits must have the same shape")
+
+        # JointCBM supplies logits; the official CPO function accepts probabilities.
+        c_sem = self._inverse_sigmoid(torch.sigmoid(concept_logits))
+        negative_logits = self._inverse_sigmoid(1 - torch.sigmoid(c_sem))
+        choices = torch.stack((c_sem, negative_logits), dim=-1)
+        sampled_positive = F.gumbel_softmax(choices, tau=self.temperature, hard=True)[:, :, 0]
+        sigmoid_probs = torch.sigmoid(c_sem / self.temperature)
+        log_positive = torch.log(sigmoid_probs + 1e-8)
+        log_negative = torch.log(1 - sigmoid_probs + 1e-8)
+        sampled_probs = sampled_positive * log_positive + (1 - sampled_positive) * log_negative
+        label_probs = targets * log_positive + (1 - targets) * log_negative
+        preference_loss = -torch.log(torch.sigmoid(self.beta * (label_probs - sampled_probs)) + 1e-8)
+
+        if self.reduction == "mean":
+            return preference_loss.mean()
+        return preference_loss.mean(dim=0).sum()
+
+
 class JointCBMLoss(nn.Module):
     """Combine class and concept losses with configurable concept reduction.
 
@@ -128,7 +179,8 @@ class JointCBMLoss(nn.Module):
     num_concepts: number of concepts, defaulting to 112 for CUB112.
     concept_weights: per-concept imbalance weights passed to ConceptLoss.
     normalize_loss: divide by 1 + lambda * num_concepts (sum) or 1 + lambda (mean).
-    concept_reduction: "sum" (original CBM, default) or "mean" (CPO).
+    concept_reduction: "sum" (original CBM, default) or "mean"; passed to BCE or CPO.
+    concept_loss_type: "bce" (default) or "cpo". CPO does not use concept_weights.
 
     forward accepts JointCBM outputs [class_logits, *concept_logits].
     By default, returns the scalar total loss for backward.
@@ -144,6 +196,7 @@ class JointCBMLoss(nn.Module):
         concept_weights=None,
         normalize_loss=False,
         concept_reduction="sum",
+        concept_loss_type="bce",
     ):
         super().__init__()
 
@@ -154,11 +207,12 @@ class JointCBMLoss(nn.Module):
         self.normalize_loss = normalize_loss
 
         self.class_loss = ClassLoss()
-        self.concept_loss = ConceptLoss(
-            num_concepts=num_concepts,
-            concept_weights=concept_weights,
-            reduction=concept_reduction,
-        )
+        if concept_loss_type == "bce":
+            self.concept_loss = ConceptLoss(num_concepts, concept_weights, reduction=concept_reduction)
+        elif concept_loss_type == "cpo":
+            self.concept_loss = CPOLoss(num_concepts, reduction=concept_reduction)
+        else:
+            raise ValueError('concept_loss_type must be "bce" or "cpo"')
 
     def forward(
         self,
