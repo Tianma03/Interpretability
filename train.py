@@ -240,6 +240,8 @@ def train(args):
             num_classes=NUM_CLASSES,
             concept_activation=args.concept_activation,
             freeze_backbone=args.freeze_backbone,
+            dropout=args.dropout,
+            concept_init=args.concept_init,
         )
     if args.freeze_backbone:
         for parameter in model.backbone.parameters():
@@ -379,6 +381,8 @@ def parse_args(argv=None):
     parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--freeze-backbone", action="store_true")
     parser.add_argument("--concept-activation", choices=["none", "sigmoid"], default="none")
+    parser.add_argument("--dropout", type=float, default=0.5, help="CBM feature dropout probability")
+    parser.add_argument("--concept-init", choices=["default", "trunc_normal"], default="trunc_normal", help="CBM concept head initialization")
     parser.add_argument("--epochs", "-e", type=int, default=1000)
     parser.add_argument("--early-stopping-patience", type=int, default=100)
     parser.add_argument("--early-stopping-monitor", choices=["accuracy", "loss"], default="accuracy")
@@ -405,6 +409,8 @@ def parse_args(argv=None):
         parser.error("weight-decay must be finite and nonnegative")
     if not 0 <= args.attr_loss_weight < float("inf"):
         parser.error("attr-loss-weight must be finite and nonnegative")
+    if not 0 <= args.dropout <= 1:
+        parser.error("dropout must be in [0, 1]")
     if args.num_workers < 0:
         parser.error("num-workers must be nonnegative")
     if args.early_stopping_patience < 1:
