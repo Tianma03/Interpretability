@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 from torch import nn
 from torchvision.models import resnet18 as tv_resnet18, ResNet18_Weights
+from torchvision.models import resnet34 as tv_resnet34, ResNet34_Weights
 from torchvision.models import resnet50 as tv_resnet50, ResNet50_Weights
 from types import MethodType
 
@@ -44,6 +45,19 @@ class ResNet18FeatureExtractor(nn.Module):
 
     def forward(self, x):
         return self.forward_features(x)
+
+
+class ResNet34FeatureExtractor(ResNet18FeatureExtractor):
+    """ResNet-34 with the same pooled 512-D feature interface as ResNet-18."""
+
+    feature_dim = 512
+
+    def __init__(self, pretrained=True):
+        nn.Module.__init__(self)
+        weights = ResNet34_Weights.IMAGENET1K_V1 if pretrained else None
+        self.encoder = tv_resnet34(weights=weights)
+        self.encoder.fc = nn.Identity()
+
 
 class ResNet50FeatureExtractor(nn.Module):
     feature_dim = 2048
@@ -420,6 +434,10 @@ def resnet18(pretrained=True, features_only=True):
     return ResNet18FeatureExtractor(pretrained=pretrained)
 
 
+def resnet34(pretrained=True, features_only=True):
+    return ResNet34FeatureExtractor(pretrained=pretrained)
+
+
 def get_backbone(name: str, pretrained: bool = True):
     """Return a feature-only backbone with model.feature_dim.
 
@@ -428,6 +446,7 @@ def get_backbone(name: str, pretrained: bool = True):
     """
     constructors = {
         "resnet18": lambda: resnet18(pretrained=pretrained, features_only=True),
+        "resnet34": lambda: resnet34(pretrained=pretrained, features_only=True),
         "resnet18_ptcv_cub": lambda: resnet18_ptcv_cub(pretrained=pretrained, features_only=True),
         "resnet50": lambda: resnet50(pretrained=pretrained, features_only=True),  
         "vit_b_16": lambda: vit_b_16(pretrained=pretrained),
