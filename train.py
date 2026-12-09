@@ -20,6 +20,7 @@ Dataset loading, transforms, and imbalance weights are provided by data.dataload
 
 import argparse
 import json
+import time
 import math
 import random
 import sys
@@ -33,7 +34,7 @@ from data.dataload import find_class_imbalance, load_data
 from model.cbm import JointCBM
 from model.cem import ConceptEmbeddingModel
 from utils.loss import JointCBMLoss
-from utils.metric import topk_concept_counts
+from utils.metric import topk_concept_counts, compute_forward_flops
 
 NUM_CONCEPTS = 112
 NUM_CLASSES = 200
@@ -260,6 +261,7 @@ def load_best_model(checkpoint_path, args, device):
                 emb_size=16,
                 training_intervention_prob=0.25,
                 c2y_layers=None,
+                keep_fc=args.keep_fc,
             )
         else:
             model = JointCBM(
@@ -362,6 +364,7 @@ def train(args):
             emb_size=16,
             training_intervention_prob=0.25,
             c2y_layers=None, # Use a linear class head.
+            keep_fc=args.keep_fc,
         )
     else:
         model = JointCBM(
@@ -378,6 +381,15 @@ def train(args):
         for parameter in model.backbone.parameters():
             parameter.requires_grad_(False)
     model = model.to(device)
+    # Model parameter statistics
+    total_params = sum(
+        p.numel() for p in model.parameters()
+    )
+    trainable_params = sum(
+    p.numel() for p in model.parameters()
+    if p.requires_grad
+    )
+    frozen_params = total_params - trainable_params
     criterion = JointCBMLoss(
         attr_loss_weight=args.attr_loss_weight,
         num_concepts=NUM_CONCEPTS,
@@ -390,7 +402,7 @@ def train(args):
     optimizer = build_optimizer(model, args)
     if not args.ckpt:
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", factor=0.1, patience=20, min_lr=1e-4,
+            optimizer, mode="min", factor=0.1, patience=args.scheduler_patience, min_lr=args.min_lr,
         )
         stop_epoch = None
     else:
@@ -409,16 +421,30 @@ def train(args):
         logger.write(str(args) + "\n")
         logger.write(str(imbalance) + "\n")
         logger.write(f"Device: {device}\n")
+        # Model complexity statistics
+        logger.write(
+            f"Total Params: {total_params:,} "
+            f"({total_params / 1e6:.4f} M)\n"
+            f"Trainable Params: {trainable_params:,} "
+            f"({trainable_params / 1e6:.4f} M)\n"
+            f"Frozen Params: {frozen_params:,} "
+            f"({frozen_params / 1e6:.4f} M)\n"
+        )
         if stop_epoch is not None:
             logger.write(f"Stop epoch:  {stop_epoch}\n")
         else:
-            logger.write("ReduceLROnPlateau: val loss, patience=20, factor=0.1, min_lr=1e-4\n")
+            logger.write(f"ReduceLROnPlateau:  {args.scheduler_monitor} loss, patience={args.scheduler_patience}, factor=0.1, min_lr={args.min_lr}\n")
         logger.write(f"train data path: {Path(args.data_dir).expanduser().resolve() / 'train.pkl'}\n")
         if args.ckpt:
             logger.write("Retraining on train + val; Val metrics below reuse Train metrics (upstream ckpt mode).\n")
-
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        training_start_time = time.perf_counter()
         with (log_dir / "metrics.jsonl").open("a", encoding="utf-8") as metrics_file:
             for epoch in range(args.epochs):
+                # Computer every epoch time
+                epoch_start_time = time.perf_counter()
                 learning_rate = optimizer.param_groups[0]["lr"]
                 train_metrics = run_epoch(model, train_loader, criterion, device, optimizer)
 
@@ -442,7 +468,11 @@ def train(args):
                         {"model_state_dict": model.state_dict()},
                         log_dir / f"best_model_{args.seed}.pth",
                     )
-
+                    
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                epoch_time = time.perf_counter() - epoch_start_time
+                
                 logger.write(
                     "Epoch [%d]:\tTrain loss: %.4f\tTrain accuracy: %.4f\t"
                     "Val loss: %.4f\tVal acc: %.4f\tBest val epoch: %d\n"
@@ -458,7 +488,7 @@ def train(args):
 
                 logger.write(
                     "Train class loss: %.4f\tTrain concept loss: %.4f\tTrain concept acc: %.4f\t"
-                    "Val class loss: %.4f\tVal concept loss: %.4f\tVal concept acc: %.4f\n"
+                    "Val class loss: %.4f\tVal concept loss: %.4f\tVal concept acc: %.4f\tTime: %.2fs\n"
                     % (
                         train_metrics["class_loss"],
                         train_metrics["concept_loss"],
@@ -466,18 +496,26 @@ def train(args):
                         val_metrics["class_loss"],
                         val_metrics["concept_loss"],
                         val_metrics["concept_accuracy"],
+                        epoch_time,
                     )
                 )
 
                 if not args.ckpt:
-                    scheduler.step(val_metrics["loss"])
+                    monitor_loss = (
+                        train_metrics["loss"]
+                        if args.scheduler_monitor == "train"
+                        else val_metrics["loss"]
+                    )
+                    scheduler.step(monitor_loss)
                 else:
                     update_learning_rate(scheduler, epoch, stop_epoch)
+
                 if epoch % 10 == 0:
                     logger.write(f"Current lr: {[group['lr'] for group in optimizer.param_groups]}\n")
 
                 metrics_file.write(json.dumps({
                     "epoch": epoch,
+                    "epoch_time": epoch_time, 
                     "lr": learning_rate,
                     "lr_after_step": optimizer.param_groups[0]["lr"],
                     "train": train_metrics,
@@ -495,6 +533,38 @@ def train(args):
                 if epoch - best_stop_epoch >= args.early_stopping_patience:
                     logger.write(f"Early stopping because val {args.early_stopping_monitor} has not improved\n")
                     break
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+        total_training_time = (
+            time.perf_counter() - training_start_time
+        )
+
+        logger.write(
+            f"\nTotal training time: {total_training_time:.2f}s\n"
+        )
+        # Peak GPU memory during training and validation
+        if device.type == "cuda":
+            peak_memory = (
+                torch.cuda.max_memory_allocated(device)
+                / 1024**2
+            )
+
+            logger.write(
+                f"Peak GPU Memory: {peak_memory:.2f} MiB\n"
+            )
+
+        # Model forward FLOPs
+        forward_flops = compute_forward_flops(
+            model,
+            args.image_size,
+            device,
+        )
+
+        logger.write(
+            f"Forward FLOPs: {forward_flops / 1e9:.4f} G\n"
+        )
+
         del model, optimizer, scheduler
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -518,9 +588,10 @@ def parse_args(argv=None):
     parser.add_argument("--log-dir", "-log_dir", default=None)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--model", choices=["cbm", "cem"], default="cbm")
-    parser.add_argument("--backbone", choices=["resnet18", "resnet18_ptcv_cub", "resnet50"], default="resnet18")
+    parser.add_argument("--backbone", choices=["resnet18", "resnet18_ptcv_cub", "resnet34", "resnet50"], default="resnet18")
     parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--freeze-backbone", action="store_true")
+    parser.add_argument("--keep-fc",action="store_true",help="Keep the original ImageNet FC layer for CEM")
     parser.add_argument("--concept-activation", choices=["none", "sigmoid"], default="none")
     parser.add_argument("--dropout", type=float, default=0.5, help="CBM feature dropout probability")
     parser.add_argument("--concept-init", choices=["default", "trunc_normal"], default="trunc_normal", help="CBM concept head initialization")
@@ -531,6 +602,9 @@ def parse_args(argv=None):
     parser.add_argument("--image-size", type=int, default=224, help="Square input crop size (default: 224)")
     parser.add_argument("--optimizer", "-optimizer", type=str.lower, choices=["sgd", "adam", "rmsprop"], default="sgd")
     parser.add_argument("--lr", "-lr", type=float, default=0.001)
+    parser.add_argument("--min-lr", type=float, default=1e-4)
+    parser.add_argument("--scheduler-monitor",choices=["train", "val"],default="val",help="Loss monitored by ReduceLROnPlateau")
+    parser.add_argument("--scheduler-patience",type=int,default=20,help="Patience for ReduceLROnPlateau")
     parser.add_argument("--weight-decay", "-weight_decay", type=float, default=0.0004)
     parser.add_argument("--scheduler-step", "-scheduler_step", type=int, default=1000, help="StepLR interval for --ckpt 1 only")
     parser.add_argument("--attr-loss-weight", "-attr_loss_weight", type=float, default=0.01)
@@ -560,8 +634,10 @@ def parse_args(argv=None):
         parser.error("num-workers must be nonnegative")
     if args.early_stopping_patience < 1:
         parser.error("early-stopping-patience must be positive")
-    if not args.ckpt and args.lr < 1e-5:
-        parser.error("lr must be at least the fixed plateau minimum of 1e-5")
+    if args.scheduler_patience < 0:
+        parser.error("scheduler-patience must be nonnegative")
+    if not 0 <= args.min_lr <= args.lr:
+        parser.error("min-lr must be in [0, lr]")
     if args.ckpt and args.early_stopping_monitor == "loss":
         parser.error("validation-loss early stopping requires --ckpt 0")
     return args
