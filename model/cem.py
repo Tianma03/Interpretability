@@ -2,7 +2,12 @@
 
 import torch
 from torch import nn
-
+from torchvision.models import (
+    resnet18,
+    resnet34,
+    ResNet18_Weights,
+    ResNet34_Weights,
+)
 from .backbone import get_backbone
 
 
@@ -22,10 +27,40 @@ class ConceptEmbeddingModel(nn.Module):
         shared_prob_gen=True,
         c2y_model=None,
         c2y_layers=None,
+        keep_fc=False,
     ):
         super().__init__()
         if isinstance(backbone, str):
-            backbone = get_backbone(backbone, pretrained=pretrained)
+            if keep_fc:
+                if backbone == "resnet18":
+                    backbone = resnet18(
+                        weights=ResNet18_Weights.IMAGENET1K_V1
+                        if pretrained else None
+                    )
+
+                elif backbone == "resnet34":
+                    backbone = resnet34(
+                        weights=ResNet34_Weights.IMAGENET1K_V1
+                        if pretrained else None
+                    )
+
+                else:
+                    raise ValueError(
+                        "keep_fc currently supports resnet18 and resnet34"
+                    )
+
+                # Keep the original ImageNet FC layer.
+                backbone.feature_dim = backbone.fc.out_features
+
+            else:
+                backbone = get_backbone(
+                    backbone, pretrained=pretrained
+                )
+
+        elif keep_fc:
+            raise ValueError(
+                "keep_fc requires a supported backbone name"
+            )
         self.backbone = backbone
         self.n_concepts = n_concepts
         self.n_tasks = n_tasks
