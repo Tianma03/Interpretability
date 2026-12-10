@@ -111,18 +111,75 @@ def build_loaders(args, device):
     return train_loader, val_loader, weights
 
 
-def build_optimizer(model, args):
-    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    options = {"lr": args.lr, "weight_decay": args.weight_decay}
+def build_optimizer(model, args, criterion=None):
 
+    # Original model parameters
+    parameters = [
+        parameter
+        for parameter in model.parameters()
+        if parameter.requires_grad
+    ]
+
+    options = {
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+    }
+
+    parameter_groups = [
+        {"params": parameters}
+    ]
+
+    # ILL noise matrix parameters
+    if args.concept_loss_type == "ill" and args.attr_loss_weight > 0:
+
+        if criterion is None:
+            raise ValueError("ILL requires criterion")
+
+        noise_parameters = [
+            parameter
+            for parameter in
+            criterion.concept_loss.noise_model.parameters()
+            if parameter.requires_grad
+        ]
+
+        noise_lr = (
+            args.lr
+            if args.ill_noise_lr is None
+            else args.ill_noise_lr
+        )
+
+        noise_group = {
+            "params": noise_parameters,
+            "lr": noise_lr,
+            "weight_decay": 0.0,
+        }
+
+        if args.optimizer in ("sgd", "rmsprop"):
+            noise_group["momentum"] = 0.0
+
+        parameter_groups.append(noise_group)
+
+    # Build optimizer
     if args.optimizer == "adam":
-        return torch.optim.Adam(parameters, **options)
+        return torch.optim.Adam(
+            parameter_groups, **options
+        )
+
     if args.optimizer == "rmsprop":
-        return torch.optim.RMSprop(parameters, momentum=0.9, **options)
-    return torch.optim.SGD(parameters, momentum=0.9, **options)
+        return torch.optim.RMSprop(
+            parameter_groups,
+            momentum=0.9,
+            **options,
+        )
+
+    return torch.optim.SGD(
+        parameter_groups,
+        momentum=0.9,
+        **options,
+    )
 
 
-def run_epoch(model, loader, criterion, device, optimizer=None):
+def run_epoch(model, loader, criterion, device, optimizer=None,ill_label_mode="noisy",):
     """Train or validate with sample-weighted means, matching upstream AverageMeter."""
     is_training = optimizer is not None
     model.train(is_training)
@@ -134,6 +191,12 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
         "accuracy": 0.0,
         "concept_accuracy": 0.0,
     }
+    # ILL loss components
+    if criterion.concept_loss_type == "ill":
+        totals.update({
+            "loss_concept_em": 0.0,
+            "loss_annotation": 0.0,
+        })
     sample_count = 0
 
     with torch.set_grad_enabled(is_training):
@@ -153,7 +216,14 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
                 outputs = model(images, concepts=concept_labels)
             else:
                 outputs= model(images)
-                
+            # ILL annotation status
+            concept_status = None
+            if criterion.concept_loss_type == "ill":
+                if not is_training or ill_label_mode == "clean":
+                    concept_status = torch.zeros_like(
+                        concept_labels,
+                        dtype=torch.long,
+                    )    
             losses = criterion(
                 outputs,
                 class_labels,
@@ -397,9 +467,10 @@ def train(args):
         normalize_loss=args.normalize_loss,
         concept_reduction=args.concept_reduction,
         concept_loss_type=args.concept_loss_type,
+        ill_init_scale=args.ill_init_scale,
     ).to(device)
 
-    optimizer = build_optimizer(model, args)
+    optimizer = build_optimizer(model, args,criterion=criterion,)
     if not args.ckpt:
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode="min", factor=0.1, patience=args.scheduler_patience, min_lr=args.min_lr,
@@ -609,7 +680,10 @@ def parse_args(argv=None):
     parser.add_argument("--scheduler-step", "-scheduler_step", type=int, default=1000, help="StepLR interval for --ckpt 1 only")
     parser.add_argument("--attr-loss-weight", "-attr_loss_weight", type=float, default=0.01)
     parser.add_argument("--concept-reduction", choices=["sum", "mean"], default="sum")
-    parser.add_argument("--concept-loss-type", choices=["bce", "cpo"], default="bce")
+    parser.add_argument("--concept-loss-type", choices=["bce", "cpo", "ill"], default="bce")
+    parser.add_argument("--ill-init-scale",type=float, default=2.0,)
+    parser.add_argument("--ill-noise-lr",type=float,default=None,)
+    parser.add_argument("--ill-label-mode", choices=["noisy", "clean"], default="noisy",)
     parser.add_argument("--weighted-loss", "-weighted_loss", choices=["multiple", "single", "none"], default="multiple")
     parser.add_argument("--normalize-loss", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--normalization", choices=["imagenet", "upstream"], default="imagenet")
