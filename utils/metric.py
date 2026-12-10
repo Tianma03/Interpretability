@@ -15,6 +15,35 @@ Related source code:
 
 import torch
 import torch.nn.functional as F
+from torch.profiler import profile, ProfilerActivity
+
+def compute_forward_flops(model, image_size, device):
+    was_training = model.training
+    model.eval()
+
+    dummy_input = torch.randn(
+        1, 3, image_size, image_size,
+        device=device
+    )
+
+    try:
+        with torch.inference_mode():
+            with profile(
+                activities=[ProfilerActivity.CPU],
+                record_shapes=True,
+                with_flops=True,
+            ) as prof:
+                model(dummy_input)
+
+        flops = sum(
+            event.flops or 0
+            for event in prof.key_averages()
+        )
+
+        return flops
+
+    finally:
+        model.train(was_training)
 
 # compute concept acc
 def topk_concept_counts(concept_scores, concept_labels):
