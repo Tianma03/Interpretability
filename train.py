@@ -229,6 +229,7 @@ def run_epoch(model, loader, criterion, device, optimizer=None,ill_label_mode="n
                 class_labels,
                 concept_labels,
                 return_components=True,
+                concept_status=concept_status,
             )
 
             if not torch.isfinite(losses["loss"]):
@@ -241,8 +242,9 @@ def run_epoch(model, loader, criterion, device, optimizer=None,ill_label_mode="n
 
             batch_size = images.size(0)
             sample_count += batch_size
-            for name in ("loss", "class_loss", "concept_loss"):
-                totals[name] += losses[name].detach().item() * batch_size
+            for name in ("loss", "class_loss", "concept_loss","loss_concept_em","loss_annotation"):
+                if name in losses:
+                    totals[name] += losses[name].detach().item() * batch_size
 
             # Concept accuracy is diagnostic only; it never contributes to the loss.
             with torch.no_grad():
@@ -517,7 +519,7 @@ def train(args):
                 # Computer every epoch time
                 epoch_start_time = time.perf_counter()
                 learning_rate = optimizer.param_groups[0]["lr"]
-                train_metrics = run_epoch(model, train_loader, criterion, device, optimizer)
+                train_metrics = run_epoch(model, train_loader, criterion, device, optimizer,ill_label_mode=args.ill_label_mode,)
 
                 if val_loader is not None:
                     val_metrics = run_epoch(model, val_loader, criterion, device)
@@ -534,9 +536,16 @@ def train(args):
                     best_val_epoch = epoch
                     best_val_acc = val_metrics["accuracy"]
                     logger.write("New model best model at epoch %d\n" % epoch)
+                    checkpoint = {
+                        "model_state_dict": model.state_dict(),
+                    }
+                    if args.concept_loss_type == "ill":
+                        checkpoint["criterion_state_dict"] = (
+                            criterion.state_dict()
+                        )
                     # Save the weights with the best classification accuracy.
                     torch.save(
-                        {"model_state_dict": model.state_dict()},
+                        checkpoint,
                         log_dir / f"best_model_{args.seed}.pth",
                     )
                     
@@ -559,7 +568,7 @@ def train(args):
 
                 logger.write(
                     "Train class loss: %.4f\tTrain concept loss: %.4f\tTrain concept acc: %.4f\t"
-                    "Val class loss: %.4f\tVal concept loss: %.4f\tVal concept acc: %.4f\tTime: %.2fs\n"
+                    "Val class loss: %.4f\tVal concept loss: %.4f\tVal concept acc: %.4f\n"
                     % (
                         train_metrics["class_loss"],
                         train_metrics["concept_loss"],
@@ -567,10 +576,34 @@ def train(args):
                         val_metrics["class_loss"],
                         val_metrics["concept_loss"],
                         val_metrics["concept_accuracy"],
-                        epoch_time,
                     )
                 )
+                if args.concept_loss_type == "ill":
 
+                    with torch.no_grad():
+                        T = criterion.concept_loss.noise_model()
+
+                        noise_rate_01 = T[:, 0, 1].mean().item()
+                        noise_rate_10 = T[:, 1, 0].mean().item()
+
+                    train_metrics["noise_rate_01"] = noise_rate_01
+                    train_metrics["noise_rate_10"] = noise_rate_10
+
+                    if len(optimizer.param_groups) > 1:
+                        train_metrics["noise_lr"] = (
+                            optimizer.param_groups[1]["lr"]
+                        )
+
+                    logger.write(
+                        f"ILL Concept EM Loss: "
+                        f"{train_metrics['loss_concept_em']:.6f}\t"
+                        f"Annotation EM Loss: "
+                        f"{train_metrics['loss_annotation']:.6f}\t"
+                        f"Noise 0->1: {noise_rate_01:.6f}\t"
+                        f"Noise 1->0: {noise_rate_10:.6f}\n"
+                    )
+                # Print epoch time for all methods
+                logger.write(f"Time: {epoch_time:.2f}s\n")
                 if not args.ckpt:
                     monitor_loss = (
                         train_metrics["loss"]
@@ -714,6 +747,16 @@ def parse_args(argv=None):
         parser.error("min-lr must be in [0, lr]")
     if args.ckpt and args.early_stopping_monitor == "loss":
         parser.error("validation-loss early stopping requires --ckpt 0")
+    if args.concept_loss_type == "ill":
+        if args.weighted_loss != "none":
+            parser.error("ILL currently requires --weighted-loss none")
+        if not 0 < args.ill_init_scale < float("inf"):
+            parser.error("ill-init-scale must be finite and positive")
+        if args.ill_noise_lr is not None:
+            if not 0 < args.ill_noise_lr < float("inf"):
+                parser.error("ill-noise-lr must be finite and positive")
+            if args.min_lr > args.ill_noise_lr:
+                parser.error("min-lr must not exceed ill-noise-lr")
     return args
 
 
