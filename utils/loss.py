@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-__all__ = ["ClassLoss", "ConceptLoss", "CPOLoss", "JointCBMLoss"]
+__all__ = ["ClassLoss", "ConceptLoss", "CPOLoss", "JointCBMLoss", "ConceptNoiseMatrixLayer", "ILLConceptLoss",]
 
 
 class ClassLoss(nn.Module):
@@ -197,6 +197,7 @@ class JointCBMLoss(nn.Module):
         normalize_loss=False,
         concept_reduction="sum",
         concept_loss_type="bce",
+        ill_init_scale=2.0,
     ):
         super().__init__()
 
@@ -205,14 +206,21 @@ class JointCBMLoss(nn.Module):
 
         self.attr_loss_weight = attr_loss_weight
         self.normalize_loss = normalize_loss
+        self.concept_loss_type = concept_loss_type
 
         self.class_loss = ClassLoss()
         if concept_loss_type == "bce":
             self.concept_loss = ConceptLoss(num_concepts, concept_weights, reduction=concept_reduction)
         elif concept_loss_type == "cpo":
             self.concept_loss = CPOLoss(num_concepts, reduction=concept_reduction)
+        elif concept_loss_type == "ill":
+            self.concept_loss = ILLConceptLoss(
+                num_concepts=num_concepts,
+                reduction=concept_reduction,
+                init_scale=ill_init_scale,
+            )
         else:
-            raise ValueError('concept_loss_type must be "bce" or "cpo"')
+            raise ValueError('concept_loss_type must be "bce", "cpo" or "ill"')
 
     def forward(
         self,
@@ -220,6 +228,7 @@ class JointCBMLoss(nn.Module):
         class_labels,
         concept_labels=None,
         return_components=False,
+        concept_status=None,
     ):
         # outputs[0] contains class logits; outputs[1:] contains raw concept logits.
         expected_outputs = self.concept_loss.num_concepts + 1
@@ -232,13 +241,22 @@ class JointCBMLoss(nn.Module):
 
         # For lambda=0, skip concept labels and use a zero scalar with matching device and dtype.
         concept_loss = class_loss.new_zeros(())
+        ill_details = {}
         if self.attr_loss_weight > 0:
             if concept_labels is None:
                 raise ValueError(
                     "concept_labels are required when attr_loss_weight > 0"
                 )
-
-            concept_loss = self.concept_loss(outputs[1:], concept_labels)
+            if self.concept_loss_type == "ill":
+                ill_details = self.concept_loss(
+                     outputs[1:],
+                     concept_labels,
+                     concept_status=concept_status,
+                     return_details=True,
+                )
+                concept_loss = ill_details["loss"]
+            else:
+                concept_loss = self.concept_loss(outputs[1:], concept_labels)
 
         loss = class_loss + self.attr_loss_weight * concept_loss
 
@@ -249,10 +267,265 @@ class JointCBMLoss(nn.Module):
             loss = loss / normalizer
 
         if return_components:
-            return {
+            results = {
                 "loss": loss,
                 "class_loss": class_loss,
                 "concept_loss": concept_loss,
+            }
+            if self.concept_loss_type == "ill":
+                results.update({
+                    "loss_concept_em": ill_details.get(
+                        "loss_concept_em", concept_loss
+                    ),
+                    "loss_annotation": ill_details.get(
+                        "loss_annotation", concept_loss
+                    ),
+                })
+            return results
+
+        return loss
+
+class ConceptNoiseMatrixLayer(nn.Module):
+    """
+    Learnable concept-wise binary noise transition.
+
+    T[m, a, b] = P(c_obs_m=b | c_true_m=a)
+
+    Shape: [M, 2, 2]
+    """
+
+    def __init__(self, num_concepts=112, init_scale=2.0):
+        super().__init__()
+
+        if num_concepts < 1:
+            raise ValueError("num_concepts must be positive")
+
+        if not 0 < init_scale < float("inf"):
+            raise ValueError("init_scale must be finite and positive")
+
+        self.num_concepts = num_concepts
+
+        init_logits = (
+            torch.eye(2)
+            .unsqueeze(0)
+            .repeat(num_concepts, 1, 1)
+            * init_scale
+        )
+
+        self.logits = nn.Parameter(init_logits)
+
+    def log_probs(self):
+        return F.log_softmax(self.logits, dim=-1)
+
+    def forward(self):
+        return self.log_probs().exp()
+
+
+class ILLConceptLoss(nn.Module):
+    """
+    Single-view Imprecise Concept Label Learning.
+
+    Concept Loss:
+        BCE between concept predictions and posterior targets.
+
+    Annotation Loss:
+        Expected negative log-likelihood of the noise matrix.
+
+    concept_status:
+        0: trusted clean label
+        1: potentially noisy label
+        2: missing label
+    """
+
+    def __init__(
+        self,
+        num_concepts=112,
+        reduction="mean",
+        init_scale=2.0,
+    ):
+        super().__init__()
+
+        if num_concepts < 1:
+            raise ValueError("num_concepts must be positive")
+
+        if reduction not in ("sum", "mean"):
+            raise ValueError(
+                'reduction must be "sum" or "mean"'
+            )
+
+        self.num_concepts = num_concepts
+        self.reduction = reduction
+
+        self.noise_model = ConceptNoiseMatrixLayer(
+            num_concepts=num_concepts,
+            init_scale=init_scale,
+        )
+
+    def _reduce(self, losses):
+        if self.reduction == "mean":
+            return losses.mean()
+
+        return losses.mean(dim=0).sum()
+
+    def forward(
+        self,
+        concept_logits,
+        concept_labels,
+        concept_status=None,
+        return_details=False,
+    ):
+        # ==========================================
+        # 1. Prepare concept logits and labels
+        # ==========================================
+
+        if isinstance(concept_logits, (list, tuple)):
+            concept_logits = torch.cat(
+                concept_logits, dim=1
+            )
+
+        if isinstance(concept_labels, (list, tuple)):
+            concept_labels = torch.stack(
+                concept_labels, dim=1
+            )
+
+        z = concept_logits.float()
+
+        targets = torch.as_tensor(
+            concept_labels,
+            device=z.device,
+            dtype=z.dtype,
+        )
+
+        if z.ndim != 2 or z.shape[1] != self.num_concepts:
+            raise ValueError("Invalid concept logits shape")
+
+        if targets.shape != z.shape:
+            raise ValueError("Invalid concept labels shape")
+
+        # ==========================================
+        # 2. Prepare annotation status
+        # ==========================================
+
+        if concept_status is None:
+            # By default, all observed labels
+            # are regarded as potentially noisy.
+            status = torch.ones_like(
+                targets,
+                dtype=torch.long,
+            )
+
+            status[targets == -1] = 2
+
+        else:
+            status = torch.as_tensor(
+                concept_status,
+                device=z.device,
+            )
+
+        if status.shape != targets.shape:
+            raise ValueError("Invalid concept_status shape")
+
+        mask_clean = status == 0
+        mask_noisy = status == 1
+        mask_missing = status == 2
+
+        if not (mask_clean | mask_noisy | mask_missing).all():
+            raise ValueError("Invalid concept status")
+
+        mask_observed = mask_clean | mask_noisy
+
+        # Replace missing labels with placeholders.
+        targets = torch.where(
+            mask_missing,
+            torch.zeros_like(targets),
+            targets,
+        )
+
+        if not ((targets == 0) | (targets == 1)).all():
+            raise ValueError("Expected binary concept labels")
+
+        # ==========================================
+        # 3. Obtain noise transition probabilities
+        # ==========================================
+
+        log_T = self.noise_model.log_probs()
+
+        # a = P(c_obs | c_true=1)
+        log_a = torch.where(
+            targets == 1,
+            log_T[:, 1, 1],
+            log_T[:, 1, 0],
+        )
+
+        # b = P(c_obs | c_true=0)
+        log_b = torch.where(
+            targets == 1,
+            log_T[:, 0, 1],
+            log_T[:, 0, 0],
+        )
+
+        # ==========================================
+        # 4. E-Step: posterior estimation
+        # ==========================================
+
+        with torch.no_grad():
+
+            p = torch.sigmoid(z)
+
+            q_noisy = torch.sigmoid(
+                z + log_a - log_b
+            )
+
+            q = torch.where(
+                mask_clean,
+                targets,
+                torch.where(
+                    mask_noisy,
+                    q_noisy,
+                    p,
+                ),
+            )
+
+        # ==========================================
+        # 5. M-Step: Concept EM Loss
+        # ==========================================
+
+        concept_elem = F.binary_cross_entropy_with_logits(
+            z,
+            q,
+            reduction="none",
+        )
+
+        loss_concept = self._reduce(
+            concept_elem * mask_observed
+        )
+
+        # ==========================================
+        # 6. M-Step: Annotation EM Loss
+        # ==========================================
+
+        annotation_elem = -(
+            q * log_a
+            + (1.0 - q) * log_b
+        )
+
+        loss_annotation = self._reduce(
+            annotation_elem * mask_noisy
+        )
+
+        # ==========================================
+        # 7. Total ILL Concept Loss
+        # ==========================================
+
+        loss = loss_concept + loss_annotation
+
+        if return_details:
+            return {
+                "loss": loss,
+                "loss_concept_em": loss_concept,
+                "loss_annotation": loss_annotation,
+                "posterior": q,
+                "noise_matrix": log_T.detach().exp(),
             }
 
         return loss
