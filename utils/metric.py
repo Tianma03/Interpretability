@@ -16,6 +16,66 @@ Related source code:
 import torch
 import torch.nn.functional as F
 from torch.profiler import profile, ProfilerActivity
+import numpy as np
+from sklearn.metrics import roc_auc_score
+
+def compute_concept_auc(concept_scores, concept_labels):
+    """
+    Compute dataset-level macro AUROC for binary concepts.
+
+    Args:
+        concept_scores: Tensor [N, C], logits or probabilities.
+        concept_labels: Tensor [N, C], binary concept labels.
+
+    Returns:
+        macro_auc: Mean AUROC across valid concepts, in [0, 1].
+        valid_concepts: Number of concepts with valid AUROC.
+    """
+    if concept_scores.ndim != 2:
+        raise ValueError(
+            "concept_scores must have shape [N, C]"
+        )
+
+    if concept_scores.shape != concept_labels.shape:
+        raise ValueError(
+            f"Shape mismatch: "
+            f"{concept_scores.shape} vs {concept_labels.shape}"
+        )
+
+    scores = concept_scores.detach().float().cpu().numpy()
+    labels = concept_labels.detach().cpu().numpy()
+
+    if not np.isfinite(scores).all():
+        raise ValueError("Concept scores contain NaN or Inf")
+
+    if not np.isin(labels, [0, 1]).all():
+        raise ValueError("Concept labels must be binary")
+
+    auc_list = []
+
+    num_concepts = scores.shape[1]
+
+    for concept_idx in range(num_concepts):
+
+        y_true = labels[:, concept_idx]
+        y_score = scores[:, concept_idx]
+
+        # AUROC requires both positive and negative labels.
+        if np.unique(y_true).size < 2:
+            continue
+
+        auc = roc_auc_score(y_true, y_score)
+
+        auc_list.append(auc)
+
+    valid_concepts = len(auc_list)
+
+    if valid_concepts == 0:
+        return None, 0
+
+    macro_auc = float(np.mean(auc_list))
+
+    return macro_auc, valid_concepts
 
 def compute_forward_flops(model, image_size, device):
     was_training = model.training
