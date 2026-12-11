@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from data.dataload import find_class_imbalance, load_data
+from data.dataload import find_class_imbalance, load_data,compute_concept_auc
 
 from model.cbm import JointCBM
 from model.cem import ConceptEmbeddingModel
@@ -263,21 +263,40 @@ def run_epoch(model, loader, criterion, device, optimizer=None,ill_label_mode="n
     return {name: value / sample_count for name, value in totals.items()}
 
 #eval models
+
 @torch.inference_mode()
 def evaluate_model(model, loader, device):
-    """Accumulate dataset-level Top-1 Class Acc and Top-K Concept Acc."""
+    """
+    Evaluate dataset-level metrics:
+        1. Task Top-1 Accuracy
+        2. Concept Top-K Accuracy
+        3. Concept Macro AUROC
+    """
     model.eval()
+
     class_correct = 0
     sample_count = 0
+
     concept_correct = 0
     concept_total = 0
 
+    # Store predictions and labels from all batches.
+    all_concept_scores = []
+    all_concept_labels = []
+
     for images, class_labels, concept_labels in loader:
+
         images = images.to(device, non_blocking=True)
-        class_labels = class_labels.to(device, non_blocking=True)
+
+        class_labels = class_labels.to(
+            device, non_blocking=True
+        )
 
         if isinstance(concept_labels, (list, tuple)):
-            concept_labels = torch.stack(concept_labels, dim=1)
+            concept_labels = torch.stack(
+                concept_labels, dim=1
+            )
+
         concept_labels = concept_labels.to(
             device=device,
             dtype=torch.float32,
@@ -285,36 +304,100 @@ def evaluate_model(model, loader, device):
         )
 
         outputs = model(images)
-        if not isinstance(outputs, (list, tuple)) or len(outputs) != NUM_CONCEPTS + 1:
-            raise ValueError(f"Expected JointCBM outputs [class_logits, *{NUM_CONCEPTS} concept_logits]")
+
+        if (
+            not isinstance(outputs, (list, tuple))
+            or len(outputs) != NUM_CONCEPTS + 1
+        ):
+            raise ValueError(
+                f"Expected outputs "
+                f"[class_logits, *{NUM_CONCEPTS} concept_logits]"
+            )
 
         class_logits = outputs[0]
-        concept_logits = torch.cat(outputs[1:], dim=1)
-        if class_logits.shape != (images.size(0), NUM_CLASSES):
-            raise ValueError(f"Expected class logits shaped [B, {NUM_CLASSES}]")
 
+        concept_logits = torch.cat(
+            outputs[1:], dim=1
+        )
+
+        if class_logits.shape != (
+            images.size(0), NUM_CLASSES
+        ):
+            raise ValueError("Invalid class logits shape")
+
+        # 1. Task Top-1 Accuracy
         predictions = class_logits.argmax(dim=1)
-        class_correct += int((predictions == class_labels).sum().item())
+
+        class_correct += int(
+            (predictions == class_labels).sum().item()
+        )
+
         sample_count += images.size(0)
 
-        # Rank raw logits directly; sigmoid saturation could introduce extra ties.
-        correct, total = topk_concept_counts(concept_logits, concept_labels)
+        # 2. Concept Top-K Accuracy
+        correct, total = topk_concept_counts(
+            concept_logits,
+            concept_labels,
+        )
+
         concept_correct += correct
         concept_total += total
+
+        # 3. Collect Concept AUROC inputs.
+        all_concept_scores.append(
+            concept_logits.detach().cpu()
+        )
+
+        all_concept_labels.append(
+            concept_labels.detach().cpu()
+        )
 
     if sample_count == 0:
         raise ValueError("Cannot evaluate an empty dataset")
 
+    # Concatenate all test batches.
+    all_concept_scores = torch.cat(
+        all_concept_scores, dim=0
+    )
+
+    all_concept_labels = torch.cat(
+        all_concept_labels, dim=0
+    )
+
+    # Dataset-level macro AUROC.
+    concept_auc, valid_concepts = compute_concept_auc(
+        all_concept_scores,
+        all_concept_labels,
+    )
+
     return {
         "samples": sample_count,
+
         "class_correct": class_correct,
-        "class_accuracy": 100.0 * class_correct / sample_count,
+
+        "class_accuracy":
+            100.0 * class_correct / sample_count,
+
         "concept_correct": concept_correct,
+
         "concept_total": concept_total,
-        "concept_accuracy": 100.0 * concept_correct / concept_total if concept_total else None,
-        "concept_metric": "topk_positive_hits_over_total_positive_labels",
+
+        "concept_accuracy":
+            100.0 * concept_correct / concept_total
+            if concept_total else None,
+
+        "concept_macro_auc": concept_auc,
+
+        "valid_concept_auc": valid_concepts,
+
+        "concept_metric":
+            "topk_positive_hits_over_total_positive_labels",
+
         "accuracy_unit": "percent",
+
+        "auc_unit": "fraction",
     }
+
 
 
 def load_best_model(checkpoint_path, args, device):
@@ -386,11 +469,20 @@ def evaluate_best_checkpoint(best_ckpt_path, args, device, logger):
     concept_acc_str = (
         "N/A" if results["concept_accuracy"] is None else f"{results['concept_accuracy']:.2f}%"
     )
+    
+    concept_auc_str = (
+    "N/A"
+    if results["concept_macro_auc"] is None
+    else f"{results['concept_macro_auc'] * 100:.2f}%"
+    )
     logger.write(
         "eval:\n"
         f"    sample:{results['samples']}\n"
         f"    Task acc: {results['class_accuracy']:.2f}%\n"
         f"    concept acc: {concept_acc_str}\n"
+        f"    Concept AUC: {concept_auc_str}\n"
+        f"    Valid concepts: "
+        f"{results['valid_concept_auc']}/{NUM_CONCEPTS}\n"
     )
 
     return results
